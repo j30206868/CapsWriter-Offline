@@ -29,7 +29,12 @@ class CTCDecoder:
 
         # 1. Inference
         t0 = time.perf_counter()
-        ctc_logits = self.models.ctc_sess.run(None, {"enc_output": enc_output})[0]
+        ctc_input_name = getattr(
+            self.models.ctc_sess,
+            "input_name",
+            self.models.ctc_sess.get_inputs()[0].name
+        )
+        ctc_logits = self.models.ctc_sess.run(None, {ctc_input_name: enc_output})[0]
         t_stats["infer"] = time.perf_counter() - t0
 
         # 2. Decoding
@@ -283,4 +288,3 @@ class StreamDecoder:
             n_gen=llm_res.n_gen, timings=timings, hotwords=hotwords,
             is_aborted=llm_res.is_aborted
         )
-

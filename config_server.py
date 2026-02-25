@@ -34,6 +34,19 @@ class ModelDownloadLinks:
     models_page = "https://github.com/HaujetZhao/CapsWriter-Offline/releases/tag/models"
 
 
+def _pick_existing_file(base_dir: Path, candidates: tuple[str, ...], fallback: str) -> Path:
+    """
+    按候选顺序选择第一个存在的文件，找不到则返回 fallback 路径。
+
+    这样可兼容不同版本模型包的命名差异（例如 int4/int8/fp16，q5_k/q8_0）。
+    """
+    for name in candidates:
+        candidate = base_dir / name
+        if candidate.exists():
+            return candidate
+    return base_dir / fallback
+
+
 class ModelPaths:
     """模型文件路径配置"""
 
@@ -57,9 +70,32 @@ class ModelPaths:
     # 默认启用了 DML 对 Encoder 和 CTC 进行加速，显卡用 fp16 模型会更快
     # 但若禁用了 DML，则建议把 Encoder 和 CTC 的 fp16 改为 int8，让可以 CPU 运行更快
     fun_asr_nano_gguf_dir = model_dir / 'Fun-ASR-Nano' / 'Fun-ASR-Nano-GGUF'
-    fun_asr_nano_gguf_encoder_adaptor = fun_asr_nano_gguf_dir / 'Fun-ASR-Nano-Encoder-Adaptor.int4.onnx'
-    fun_asr_nano_gguf_ctc = fun_asr_nano_gguf_dir / 'Fun-ASR-Nano-CTC.int4.onnx'
-    fun_asr_nano_gguf_llm_decode = fun_asr_nano_gguf_dir / 'Fun-ASR-Nano-Decoder.q5_k.gguf'
+    fun_asr_nano_gguf_encoder_adaptor = _pick_existing_file(
+        fun_asr_nano_gguf_dir,
+        (
+            'Fun-ASR-Nano-Encoder-Adaptor.int4.onnx',
+            'Fun-ASR-Nano-Encoder-Adaptor.int8.onnx',
+            'Fun-ASR-Nano-Encoder-Adaptor.fp16.onnx',
+        ),
+        'Fun-ASR-Nano-Encoder-Adaptor.int4.onnx',
+    )
+    fun_asr_nano_gguf_ctc = _pick_existing_file(
+        fun_asr_nano_gguf_dir,
+        (
+            'Fun-ASR-Nano-CTC.int4.onnx',
+            'Fun-ASR-Nano-CTC.int8.onnx',
+            'Fun-ASR-Nano-CTC.fp16.onnx',
+        ),
+        'Fun-ASR-Nano-CTC.int4.onnx',
+    )
+    fun_asr_nano_gguf_llm_decode = _pick_existing_file(
+        fun_asr_nano_gguf_dir,
+        (
+            'Fun-ASR-Nano-Decoder.q5_k.gguf',
+            'Fun-ASR-Nano-Decoder.q8_0.gguf',
+        ),
+        'Fun-ASR-Nano-Decoder.q5_k.gguf',
+    )
     fun_asr_nano_gguf_token = fun_asr_nano_gguf_dir / 'tokens.txt'
     fun_asr_nano_gguf_hotwords = Path() / 'hot-server.txt'
 
@@ -112,4 +148,3 @@ class FunASRNanoGGUFArgs:
     similar_threshold = 0.6     # 热词相似度阈值
     max_hotwords = 20           # 每次替换的最大热词数
     verbose = False
-

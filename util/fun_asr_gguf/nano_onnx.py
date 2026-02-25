@@ -89,6 +89,41 @@ class NumPyPreprocessor:
             
         return lfr_feat
 
+
+def _dtype_from_ort_type(ort_type: str):
+    if 'float16' in ort_type:
+        return np.float16
+    return np.float32
+
+
+def _detect_encoder_schema(encoder_sess):
+    """
+    识别 Encoder 输入协议。
+
+    兼容两种模型：
+    1) 旧版: lfr_feat + mask
+    2) 新版: audio + ilens
+    """
+    inputs = {i.name: i for i in encoder_sess.get_inputs()}
+
+    if 'lfr_feat' in inputs and 'mask' in inputs:
+        return 'lfr', inputs['lfr_feat'], inputs['mask']
+
+    if 'audio' in inputs and 'ilens' in inputs:
+        return 'audio', inputs['audio'], inputs['ilens']
+
+    # 兜底：一个浮点输入 + 一个整型输入
+    float_inputs = [i for i in inputs.values() if 'float' in i.type]
+    int_inputs = [i for i in inputs.values() if 'int' in i.type]
+    if len(float_inputs) == 1 and len(int_inputs) >= 1:
+        main_in = float_inputs[0]
+        len_in = int_inputs[0]
+        # 3D 输入通常是 [B, C, samples]，视为音频输入
+        mode = 'audio' if len(main_in.shape) == 3 else 'lfr'
+        return mode, main_in, len_in
+
+    raise ValueError(f"无法识别 Encoder 输入格式: {[i.name for i in encoder_sess.get_inputs()]}")
+
 def load_onnx_models(encoder_path, ctc_path, padding_secs=30, dml_enable=True):
     """步骤 1: 加载 ONNX 音频编码器和 CTC Head 并进行热身"""
     # print("\n[1] 加载 ONNX Models (Encoder + CTC)...")
@@ -115,50 +150,100 @@ def load_onnx_models(encoder_path, ctc_path, padding_secs=30, dml_enable=True):
         sess_options=session_opts, 
         providers=providers
     )
-    
-    # 动态初始化预处理器 (不再依赖外部 .npy)
-    encoder_sess.preprocessor = NumPyPreprocessor()
 
-    # 获取输入类型
-    enc_in_type = encoder_sess.get_inputs()[0].type
-    enc_dtype = np.float16 if 'float16' in enc_in_type else np.float32
-    
+    # 识别 Encoder 输入协议并缓存元数据
+    enc_mode, enc_main_in, enc_len_in = _detect_encoder_schema(encoder_sess)
+    encoder_sess.input_mode = enc_mode
+    encoder_sess.main_input_name = enc_main_in.name
+    encoder_sess.len_input_name = enc_len_in.name
+    encoder_sess.main_input_dtype = _dtype_from_ort_type(enc_main_in.type)
+    encoder_sess.len_input_dtype = np.int64 if 'int64' in enc_len_in.type else np.int32
+    logger.info(
+        f"Encoder schema: mode={enc_mode}, main={enc_main_in.name}:{enc_main_in.type}, "
+        f"length={enc_len_in.name}:{enc_len_in.type}"
+    )
+
+    # 仅旧版 lfr 模型需要外部预处理
+    if enc_mode == 'lfr':
+        encoder_sess.preprocessor = NumPyPreprocessor()
+
     ctc_in = ctc_sess.get_inputs()[0]
-    ctc_dtype = np.float16 if 'float16' in ctc_in.type else np.float32
+    ctc_sess.input_name = ctc_in.name
+    ctc_dtype = _dtype_from_ort_type(ctc_in.type)
 
     # 温热 (Warmup)
     if padding_secs > 0:
-        target_t_lfr = int((padding_secs * 100 + 5) // 6) + 1
-        dummy_lfr = np.zeros((1, target_t_lfr, 560), dtype=enc_dtype)
-        dummy_mask = np.ones((1, target_t_lfr), dtype=enc_dtype)
-        encoder_sess.run(None, {'lfr_feat': dummy_lfr, 'mask': dummy_mask})
+        if enc_mode == 'audio':
+            target_samples = max(1, int(padding_secs * 16000))
+            dummy_audio = np.zeros((1, 1, target_samples), dtype=encoder_sess.main_input_dtype)
+            dummy_ilens = np.array([target_samples], dtype=encoder_sess.len_input_dtype)
+            enc_outputs = encoder_sess.run(None, {
+                encoder_sess.main_input_name: dummy_audio,
+                encoder_sess.len_input_name: dummy_ilens
+            })
+            target_t = enc_outputs[0].shape[1]
+        else:
+            target_t = int((padding_secs * 100 + 5) // 6) + 1
+            dummy_lfr = np.zeros((1, target_t, 560), dtype=encoder_sess.main_input_dtype)
+            dummy_mask = np.ones((1, target_t), dtype=encoder_sess.main_input_dtype)
+            encoder_sess.run(None, {
+                encoder_sess.main_input_name: dummy_lfr,
+                encoder_sess.len_input_name: dummy_mask
+            })
         
         # CTC Warmup
-        dummy_enc = np.zeros((1, target_t_lfr, 512), dtype=ctc_dtype)
-        ctc_sess.run(None, {ctc_in.name: dummy_enc})
+        dummy_enc = np.zeros((1, target_t, 512), dtype=ctc_dtype)
+        ctc_sess.run(None, {ctc_sess.input_name: dummy_enc})
 
     t_cost = time.perf_counter() - t_start
     return encoder_sess, ctc_sess, t_cost
 
 def encode_audio(audio, encoder_sess, padding_secs=30):
     """使用 Clean Encoder 获取嵌入，支持特征级 Padding 以规避 DML 重编译"""
-    
-    # 1. 外部预处理 (NumPy) - 单独计时
-    lfr_feat = encoder_sess.preprocessor(audio)
-    
-    actual_t_lfr = lfr_feat.shape[0]
-    
-    # 2. 定长 Padding (针对 LFR 特征级)
-    # CPU 模式下可以降低 Padding 长度以节省计算
+
+    mode = getattr(encoder_sess, 'input_mode', 'lfr')
+
+    # CPU 模式下可降低 padding，减少无谓计算
     if encoder_sess.get_providers()[0] == 'CPUExecutionProvider':
         padding_secs = min(padding_secs, 1.0)
-        
+
+    if mode == 'audio':
+        actual_samples = int(len(audio))
+        target_samples = max(1, int(padding_secs * 16000))
+        enc_dtype = getattr(encoder_sess, 'main_input_dtype', np.float32)
+
+        audio_input = audio.astype(enc_dtype, copy=False)
+        if actual_samples < target_samples:
+            padded_audio = np.zeros(target_samples, dtype=enc_dtype)
+            padded_audio[:actual_samples] = audio_input
+            audio_input = padded_audio
+
+        audio_feed = audio_input.reshape(1, 1, -1)
+        ilens_feed = np.array(
+            [actual_samples],
+            dtype=getattr(encoder_sess, 'len_input_dtype', np.int64)
+        )
+
+        outputs = encoder_sess.run(None, {
+            encoder_sess.main_input_name: audio_feed,
+            encoder_sess.len_input_name: ilens_feed
+        })
+
+        enc_output = outputs[0]  # [1, T, 512]
+        adaptor_raw = outputs[1] # [1, T, 1024]
+
+        # 新版模型时间轴: T = samples // 960 + 1
+        target_len = max(1, actual_samples // 960 + 1)
+        target_len = min(target_len, adaptor_raw.shape[1])
+        audio_embd = adaptor_raw[0, :target_len, :].astype(np.float32)
+        return audio_embd, enc_output
+
+    # 旧版：外部预处理生成 lfr_feat + mask
+    lfr_feat = encoder_sess.preprocessor(audio)
+    actual_t_lfr = lfr_feat.shape[0]
     target_t_lfr = int((padding_secs * 100 + 5) // 6) + 1
-    
-    # 动态类型检测
-    enc_in_type = encoder_sess.get_inputs()[0].type
-    enc_dtype = np.float16 if 'float16' in enc_in_type else np.float32
-    
+    enc_dtype = getattr(encoder_sess, 'main_input_dtype', np.float32)
+
     if actual_t_lfr < target_t_lfr:
         padded_feat = np.zeros((target_t_lfr, 560), dtype=enc_dtype)
         padded_feat[:actual_t_lfr, :] = lfr_feat.astype(enc_dtype)
@@ -170,25 +255,19 @@ def encode_audio(audio, encoder_sess, padding_secs=30):
         lfr_input = lfr_feat.astype(enc_dtype)
         mask_input = np.ones(actual_t_lfr, dtype=enc_dtype)
 
-    # 3. 推理 (使用 OrtValue 减少数据拷贝)
-    lfr_feed = lfr_input.reshape(1, -1, 560)
-    mask_feed = mask_input.reshape(1, -1)
-    
     outputs = encoder_sess.run(None, {
-        'lfr_feat': lfr_feed,
-        'mask': mask_feed
+        encoder_sess.main_input_name: lfr_input.reshape(1, -1, 560),
+        encoder_sess.len_input_name: mask_input.reshape(1, -1)
     })
-    
+
     enc_output = outputs[0]  # [1, T_lfr, 512]
     adaptor_raw = outputs[1] # [1, T_adapt, 1024]
-    
-    # 4. 长度裁切 (计算有效帧数)
+
     T_mel_valid = (len(audio) // 160) + 1
     T_lfr_valid = (T_mel_valid + 5) // 6
     olens_1 = 1 + (T_lfr_valid - 3 + 2) // 2
     target_len = (1 + (olens_1 - 3 + 2) // 2 - 1) // 2 + 1
-    
+    target_len = min(target_len, adaptor_raw.shape[1])
     audio_embd = adaptor_raw[0, :target_len, :].astype(np.float32)
-    
-    # 返回值：[1, T, 1024], enc_output, 以及预处理耗时
+
     return audio_embd, enc_output
